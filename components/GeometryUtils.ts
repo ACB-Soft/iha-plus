@@ -1,4 +1,15 @@
 import * as turf from '@turf/turf';
+import jstsPkg from '@turf/jsts';
+
+const jstsResolved: any = (jstsPkg as any)?.BufferOp ? jstsPkg : (jstsPkg as any)?.default || jstsPkg;
+const { BufferOp, GeoJSONReader, GeoJSONWriter } = jstsResolved;
+
+const jstsReader = new GeoJSONReader();
+const jstsWriter = new GeoJSONWriter();
+
+const JSTS_CAP_SQUARE = 3;
+const JSTS_JOIN_MITRE = 2;
+const DEFAULT_MITRE_LIMIT = 1.42;
 
 export interface Point {
   lat: number;
@@ -215,103 +226,156 @@ const extractBufferedPolygons = (feature: any): BufferedPolygon[] => {
 };
 
 /**
- * Creates a topologically valid Turf.js buffer feature from a single polyline.
+ * Creates a topologically valid square buffer (CAP_SQUARE + JOIN_MITRE)
+ * in a local metric tangent plane using JSTS BufferOp.
+ * Passing multiple lines runs a single MultiLineString buffer so all touching
+ * or overlapping corridors merge cleanly without gaps or seam artifacts.
  */
-const createLineBufferFeature = (coords: Point[], bufferMeters: number, steps: number = 12): any | null => {
-  if (bufferMeters <= 0 || !coords || coords.length === 0) return null;
-  const cleaned = sanitizeLineCoords(coords);
-  if (cleaned.length === 0) return null;
+const createSquareBufferFeature = (
+  lines: Point[][],
+  bufferMeters: number,
+  mitreLimit: number = DEFAULT_MITRE_LIMIT
+): any | null => {
+  if (bufferMeters <= 0 || !lines || lines.length === 0) return null;
+
+  const cleanedLines = lines
+    .map(l => sanitizeLineCoords(l))
+    .filter(l => l.length >= 1);
+
+  if (cleanedLines.length === 0) return null;
+
+  const allPts = cleanedLines.flat();
+  const originLat = allPts.reduce((s, p) => s + p.lat, 0) / allPts.length;
+  const originLng = allPts.reduce((s, p) => s + p.lng, 0) / allPts.length;
+  const latRad = (originLat * Math.PI) / 180;
+  const metersPerDegLat = 111132.92 - 559.82 * Math.cos(2 * latRad) + 1.175 * Math.cos(4 * latRad);
+  const metersPerDegLng = 111412.84 * Math.cos(latRad) - 93.5 * Math.cos(3 * latRad);
+
+  const toLocal = (p: Point): [number, number] => [
+    (p.lng - originLng) * metersPerDegLng,
+    (p.lat - originLat) * metersPerDegLat
+  ];
+  const toGeo = ([x, y]: number[]): [number, number] => [
+    originLng + x / metersPerDegLng,
+    originLat + y / metersPerDegLat
+  ];
+  const mapCoordsToGeo = (coords: any): any =>
+    typeof coords[0] === 'number' ? toGeo(coords) : coords.map(mapCoordsToGeo);
 
   try {
-    if (cleaned.length === 1) {
-      return turf.buffer(turf.point([cleaned[0].lng, cleaned[0].lat]), bufferMeters, {
-        units: 'meters',
-        steps
-      }) || null;
+    const validLineStrings = cleanedLines.filter(l => l.length >= 2);
+    const singlePoints = cleanedLines.filter(l => l.length === 1).map(l => l[0]);
+
+    let jstsGeom: any = null;
+
+    if (validLineStrings.length === 1 && singlePoints.length === 0) {
+      jstsGeom = jstsReader.read({
+        type: 'LineString',
+        coordinates: validLineStrings[0].map(toLocal)
+      });
+    } else if (validLineStrings.length > 0 && singlePoints.length === 0) {
+      jstsGeom = jstsReader.read({
+        type: 'MultiLineString',
+        coordinates: validLineStrings.map(l => l.map(toLocal))
+      });
+    } else if (validLineStrings.length === 0 && singlePoints.length === 1) {
+      jstsGeom = jstsReader.read({
+        type: 'Point',
+        coordinates: toLocal(singlePoints[0])
+      });
+    } else {
+      const geoms: any[] = [];
+      if (validLineStrings.length > 0) {
+        geoms.push({
+          type: 'MultiLineString',
+          coordinates: validLineStrings.map(l => l.map(toLocal))
+        });
+      }
+      singlePoints.forEach(pt => {
+        geoms.push({ type: 'Point', coordinates: toLocal(pt) });
+      });
+      jstsGeom = jstsReader.read({
+        type: 'GeometryCollection',
+        geometries: geoms
+      });
     }
-    const line = turf.lineString(cleaned.map(c => [c.lng, c.lat]));
-    return turf.buffer(line, bufferMeters, {
-      units: 'meters',
-      steps
-    }) || null;
-  } catch {
-    return null;
+
+    const op = new BufferOp(jstsGeom);
+    op._bufParams.setEndCapStyle(JSTS_CAP_SQUARE);
+    op._bufParams.setJoinStyle(JSTS_JOIN_MITRE);
+    op._bufParams.setMitreLimit(mitreLimit);
+
+    const bufferedLocal = op.getResultGeometry(bufferMeters);
+    const geoJsonGeom = jstsWriter.write(bufferedLocal);
+    if (!geoJsonGeom || !geoJsonGeom.coordinates) return null;
+
+    const geoFeature = {
+      type: 'Feature',
+      properties: {},
+      geometry: {
+        type: geoJsonGeom.type,
+        coordinates: mapCoordsToGeo(geoJsonGeom.coordinates)
+      }
+    };
+
+    try {
+      return turf.cleanCoords(geoFeature as any);
+    } catch {
+      return geoFeature;
+    }
+  } catch (err) {
+    console.warn('JSTS square buffer failed, falling back to Turf buffer:', err);
+    // Fallback to Turf's topological buffer if JSTS hits an unexpected edge case
+    try {
+      const fallbacks = cleanedLines.map(l =>
+        l.length === 1
+          ? turf.buffer(turf.point([l[0].lng, l[0].lat]), bufferMeters, { units: 'meters', steps: 8 })
+          : turf.buffer(turf.lineString(l.map(c => [c.lng, c.lat])), bufferMeters, { units: 'meters', steps: 8 })
+      ).filter(Boolean) as any[];
+      if (fallbacks.length === 0) return null;
+      if (fallbacks.length === 1) return fallbacks[0];
+      return turf.union(turf.featureCollection(fallbacks)) || fallbacks[0];
+    } catch {
+      return null;
+    }
   }
 };
 
 /**
- * Buffers a single LineString into one or more topologically valid polygons
- * (preserving inner holes if the buffered line forms a loop).
+ * Buffers a single LineString into one or more topologically valid square polygons
+ * (CAP_SQUARE + JOIN_MITRE, preserving inner holes if the buffered line forms a loop).
  */
 export const bufferSingleLine = (
   coords: Point[],
-  bufferMeters: number,
-  steps: number = 12
+  bufferMeters: number
 ): BufferedPolygon[] => {
-  const buffered = createLineBufferFeature(coords, bufferMeters, steps);
+  const buffered = createSquareBufferFeature([coords], bufferMeters);
   if (!buffered) return [];
   return extractBufferedPolygons(buffered);
 };
 
 /**
- * Buffers multiple LineStrings and merges/dissolves all overlapping or touching
- * buffer areas into unified polygons using Turf.js union.
+ * Buffers multiple LineStrings using square caps and mitered joins, merging/dissolving
+ * all overlapping or touching buffer areas into unified polygons in one topological pass.
  */
 export const bufferAndMergeLines = (
   lines: Point[][],
-  bufferMeters: number,
-  steps: number = 12
+  bufferMeters: number
 ): BufferedPolygon[] => {
-  if (bufferMeters <= 0 || !lines || lines.length === 0) return [];
-
-  const features: any[] = [];
-  for (const lineCoords of lines) {
-    const buf = createLineBufferFeature(lineCoords, bufferMeters, steps);
-    if (buf && buf.geometry) {
-      features.push(buf);
-    }
-  }
-
-  if (features.length === 0) return [];
-  if (features.length === 1) return extractBufferedPolygons(features[0]);
-
-  try {
-    const merged = turf.union(turf.featureCollection(features));
-    if (merged && merged.geometry) {
-      return extractBufferedPolygons(merged);
-    }
-  } catch {
-    // Iterative union fallback if bulk union encounters a topology edge case
-    try {
-      let acc = features[0];
-      for (let i = 1; i < features.length; i++) {
-        try {
-          const next = turf.union(turf.featureCollection([acc, features[i]]));
-          if (next && next.geometry) acc = next;
-        } catch {
-          // Keep accumulated polygon
-        }
-      }
-      if (acc && acc.geometry) {
-        return extractBufferedPolygons(acc);
-      }
-    } catch {
-      // Fall through to individual polygons
-    }
-  }
-
-  return features.flatMap(f => extractBufferedPolygons(f));
+  const buffered = createSquareBufferFeature(lines, bufferMeters);
+  if (!buffered) return [];
+  return extractBufferedPolygons(buffered);
 };
 
 /**
- * Expands a LineString (polyline) into a single closed Polygon outer ring using
- * topologically valid Turf.js buffer logic (handles sharp bends, hairpins, loops,
- * self-intersections, and duplicate vertices without gaps or bowties).
+ * Expands a LineString (polyline) into a single closed square Polygon outer ring using
+ * topologically valid JSTS square buffer logic (CAP_SQUARE + JOIN_MITRE, handles sharp
+ * bends, hairpins, loops, self-intersections, and duplicate vertices without gaps or bowties).
  */
 export const expandLineToPolygon = (coords: Point[], bufferMeters: number): Point[] => {
   if (bufferMeters <= 0 || !coords || coords.length < 2) return coords;
 
-  const polygons = bufferSingleLine(coords, bufferMeters, 12);
+  const polygons = bufferSingleLine(coords, bufferMeters);
   if (polygons.length === 0) return coords;
 
   if (polygons.length === 1) return polygons[0].outer;
