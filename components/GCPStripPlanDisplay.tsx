@@ -7,7 +7,7 @@ import { KMLFeature } from './KMLUtils';
 import GlobalFooter from './GlobalFooter';
 import Header from './Header';
 import { FlightConfig } from '../src/types/flight';
-import { calculatePolygonArea, expandLineToPolygon, splitLineByDistance, Point, calculateOptimumFlightAngle, generateStripFlightRoute, calculateLineBearing, calculateDJIPilot2Stats, formatDurationText } from './GeometryUtils';
+import { calculatePolygonArea, expandLineToPolygon, bufferSingleLine, bufferAndMergeLines, sanitizeLineCoords, splitLineByDistance, Point, calculateOptimumFlightAngle, generateStripFlightRoute, calculateLineBearing, calculateDJIPilot2Stats, formatDurationText } from './GeometryUtils';
 import { generateFlightPlanPDF } from '../src/utils/pdfExport';
 
 // Fix Leaflet icon issue
@@ -170,19 +170,33 @@ const GCPStripPlanDisplay: React.FC<Props> = ({ projectName, features, config, o
     setShowExportModal(true);
   };
 
+  const stripBufferVal = config.stripBuffer || 50;
+  const isStripSplit = typeof config.stripSplitDistance === 'number' && config.stripSplitDistance > 0;
+
+  const lineFeaturesOnly = useMemo(
+    () => features.filter(f => f.type === 'LineString'),
+    [features]
+  );
+
+  // Merged corridor polygons for all LineString features (dissolves overlapping/touching buffers)
+  const mergedStripPolygons = useMemo(() => {
+    if (lineFeaturesOnly.length === 0) return [];
+    const lines = lineFeaturesOnly.map(lf => lf.coordinates.map(c => ({ lat: c.lat, lng: c.lng })));
+    return bufferAndMergeLines(lines, stripBufferVal);
+  }, [lineFeaturesOnly, stripBufferVal]);
+
   const boundaryArea = useMemo(() => {
     let totalArea = 0;
     features.forEach(f => {
       if (f.type === 'Polygon') {
         totalArea += calculatePolygonArea(f.coordinates.map(c => ({ lat: c.lat, lng: c.lng })));
-      } else if (f.type === 'LineString') {
-        const stripBuf = config.stripBuffer || 50;
-        const expanded = expandLineToPolygon(f.coordinates.map(c => ({ lat: c.lat, lng: c.lng })), stripBuf);
-        totalArea += calculatePolygonArea(expanded);
       }
     });
+    if (mergedStripPolygons.length > 0) {
+      totalArea += mergedStripPolygons.reduce((sum, p) => sum + p.areaHa, 0);
+    }
     return totalArea;
-  }, [features, config]);
+  }, [features, mergedStripPolygons]);
 
   const totalStripLength = useMemo(() => {
     let totalMeters = 0;
@@ -248,21 +262,22 @@ const GCPStripPlanDisplay: React.FC<Props> = ({ projectName, features, config, o
       const lineFeatures = features.filter(f => f.type === 'LineString');
       const polygonFeature = features.find(f => f.type === 'Polygon');
 
-      const allLineCoords: [number, number][] = [];
-
+      const rawLineGroups: Point[][] = [];
       if (lineFeatures.length > 0) {
         lineFeatures.forEach(lf => {
-          lf.coordinates.forEach(c => {
-            allLineCoords.push([c.lng, c.lat]);
-          });
+          const cleaned = sanitizeLineCoords(lf.coordinates.map(c => ({ lat: c.lat, lng: c.lng })));
+          if (cleaned.length >= 2) {
+            rawLineGroups.push(cleaned);
+          }
         });
       } else if (polygonFeature) {
-        polygonFeature.coordinates.forEach(c => {
-          allLineCoords.push([c.lng, c.lat]);
-        });
+        const cleaned = sanitizeLineCoords(polygonFeature.coordinates.map(c => ({ lat: c.lat, lng: c.lng })));
+        if (cleaned.length >= 2) {
+          rawLineGroups.push(cleaned);
+        }
       }
 
-      if (allLineCoords.length < 2) return { ykns: [], spineSegs: [], spineMarkers: [] };
+      if (rawLineGroups.length === 0) return { ykns: [], spineSegs: [], spineMarkers: [] };
 
       // Optional sub-area polygon filter
       let subAreaPoly: any = null;
@@ -277,11 +292,10 @@ const GCPStripPlanDisplay: React.FC<Props> = ({ projectName, features, config, o
         }
       }
 
-      const linePoints: Point[] = allLineCoords.map(c => ({ lng: c[0], lat: c[1] }));
       const isSplit = typeof config.stripSplitDistance === 'number' && config.stripSplitDistance > 0;
-      const rawSegments: Point[][] = isSplit
-        ? splitLineByDistance(linePoints, config.stripSplitDistance!, 20)
-        : [linePoints];
+      const rawSegments: Point[][] = rawLineGroups.flatMap(group =>
+        isSplit ? splitLineByDistance(group, config.stripSplitDistance!, 20) : [group]
+      );
 
       const stripBuffer = config.stripBuffer || 50;
       const startOffset = config.gcpStartOffset || 10;
@@ -518,31 +532,27 @@ const GCPStripPlanDisplay: React.FC<Props> = ({ projectName, features, config, o
     </Placemark>`;
     }
 
-    if (lineFeature) {
-      const linePts = lineFeature.coordinates.map(c => ({ lat: c.lat, lng: c.lng }));
-      const isSplit = typeof config.stripSplitDistance === 'number' && config.stripSplitDistance > 0;
-      const splitSegs = isSplit ? splitLineByDistance(linePts, config.stripSplitDistance!, 20) : [linePts];
-
-      if (type === 'ykn_plan') {
-        tahditKml += `
-    <Placemark>
-      <name>2-TAHDIT</name>
-      <Style>
-        <LineStyle><color>ff0000ff</color><width>3</width></LineStyle>
-      </Style>
-      <LineString>
-        <coordinates>
-          ${lineFeature.coordinates.map(c => `${c.lng},${c.lat},0`).join(' ')}
-        </coordinates>
-      </LineString>
-    </Placemark>`;
-      }
-
-      ucusPlaniKml += splitSegs.map((seg, sIdx) => {
-        const expanded = expandLineToPolygon(seg, config.stripBuffer || 50);
+    const allLineFeatures = features.filter(f => f.type === 'LineString');
+    const closeRing = (ring: Point[]) =>
+      ring.length > 0 && (ring[0].lat !== ring[ring.length - 1].lat || ring[0].lng !== ring[ring.length - 1].lng)
+        ? [...ring, ring[0]]
+        : ring;
+    const renderKmlPolygon = (name: string, outer: Point[], holes: Point[][] = []) => {
+      const closedOuter = closeRing(outer);
+      const innerBoundaries = holes.map(hole => {
+        const closedHole = closeRing(hole);
         return `
+        <innerBoundaryIs>
+          <LinearRing>
+            <coordinates>
+              ${closedHole.map(c => `${c.lng},${c.lat},0`).join(' ')}
+            </coordinates>
+          </LinearRing>
+        </innerBoundaryIs>`;
+      }).join('');
+      return `
     <Placemark>
-      <name>1-UCUS_PLANI${splitSegs.length > 1 ? ` (Bölüm ${sIdx + 1})` : ''}</name>
+      <name>${name}</name>
       <Style>
         <LineStyle><color>ff7fffff</color><width>3</width></LineStyle>
         <PolyStyle><color>807fffff</color><fill>1</fill></PolyStyle>
@@ -551,14 +561,58 @@ const GCPStripPlanDisplay: React.FC<Props> = ({ projectName, features, config, o
         <outerBoundaryIs>
           <LinearRing>
             <coordinates>
-              ${expanded.map(c => `${c.lng},${c.lat},0`).join(' ')}
-              ${expanded[0].lng},${expanded[0].lat},0
+              ${closedOuter.map(c => `${c.lng},${c.lat},0`).join(' ')}
             </coordinates>
           </LinearRing>
-        </outerBoundaryIs>
+        </outerBoundaryIs>${innerBoundaries}
       </Polygon>
     </Placemark>`;
-      }).join('');
+    };
+
+    if (allLineFeatures.length > 0) {
+      if (type === 'ykn_plan') {
+        allLineFeatures.forEach((lf, lIdx) => {
+          tahditKml += `
+    <Placemark>
+      <name>${allLineFeatures.length > 1 ? `2-TAHDIT (${lIdx + 1})` : '2-TAHDIT'}</name>
+      <Style>
+        <LineStyle><color>ff0000ff</color><width>3</width></LineStyle>
+      </Style>
+      <LineString>
+        <coordinates>
+          ${lf.coordinates.map(c => `${c.lng},${c.lat},0`).join(' ')}
+        </coordinates>
+      </LineString>
+    </Placemark>`;
+        });
+      }
+
+      if (isStripSplit) {
+        let partNum = 1;
+        allLineFeatures.forEach(lf => {
+          const linePts = lf.coordinates.map(c => ({ lat: c.lat, lng: c.lng }));
+          const splitSegs = splitLineByDistance(linePts, config.stripSplitDistance!, 20);
+          splitSegs.forEach(seg => {
+            const bufferedPolys = bufferSingleLine(seg, stripBufferVal);
+            if (bufferedPolys.length > 0) {
+              bufferedPolys.forEach(bp => {
+                ucusPlaniKml += renderKmlPolygon(`1-UCUS_PLANI (Bölüm ${partNum})`, bp.outer, bp.holes);
+              });
+            } else {
+              const expanded = expandLineToPolygon(seg, stripBufferVal);
+              if (expanded.length >= 3) {
+                ucusPlaniKml += renderKmlPolygon(`1-UCUS_PLANI (Bölüm ${partNum})`, expanded);
+              }
+            }
+            partNum++;
+          });
+        });
+      } else {
+        mergedStripPolygons.forEach((bp, idx) => {
+          const label = mergedStripPolygons.length > 1 ? `1-UCUS_PLANI (Alan ${idx + 1})` : '1-UCUS_PLANI';
+          ucusPlaniKml += renderKmlPolygon(label, bp.outer, bp.holes);
+        });
+      }
     }
 
     if (config.subAreaKmlData) {
@@ -826,30 +880,67 @@ const GCPStripPlanDisplay: React.FC<Props> = ({ projectName, features, config, o
               );
             } else if (f.type === 'LineString') {
               const linePts = f.coordinates.map(c => ({ lat: c.lat, lng: c.lng }));
-              const isSplit = typeof config.stripSplitDistance === 'number' && config.stripSplitDistance > 0;
-              const splitSegs = isSplit ? splitLineByDistance(linePts, config.stripSplitDistance!, 20) : [linePts];
+              const splitSegs = isStripSplit ? splitLineByDistance(linePts, config.stripSplitDistance!, 20) : [];
 
               return (
                 <React.Fragment key={i}>
                   <Polyline positions={f.coordinates.map(c => [c.lat, c.lng] as [number, number])} color="red" weight={3} />
-                  {splitSegs.map((seg, sIdx) => {
-                    const expanded = expandLineToPolygon(seg, config.stripBuffer || 50);
-                    return (
-                      <Polygon 
-                        key={sIdx} 
-                        positions={expanded.map(c => [c.lat, c.lng] as [number, number])} 
-                        color="#ffff7f" 
-                        fillColor="#ffff7f" 
-                        fillOpacity={0.5} 
-                        weight={3} 
+                  {isStripSplit && splitSegs.flatMap((seg, sIdx) => {
+                    const bufferedPolys = bufferSingleLine(seg, stripBufferVal);
+                    if (bufferedPolys.length === 0) {
+                      const expanded = expandLineToPolygon(seg, stripBufferVal);
+                      return [
+                        <Polygon
+                          key={`seg-${i}-${sIdx}`}
+                          positions={expanded.map(c => [c.lat, c.lng] as [number, number])}
+                          color="#ffff7f"
+                          fillColor="#ffff7f"
+                          fillOpacity={0.5}
+                          weight={3}
+                        />
+                      ];
+                    }
+                    return bufferedPolys.map((bp, bpIdx) => (
+                      <Polygon
+                        key={`seg-${i}-${sIdx}-${bpIdx}`}
+                        positions={
+                          bp.holes.length > 0
+                            ? [
+                                bp.outer.map(c => [c.lat, c.lng] as [number, number]),
+                                ...bp.holes.map(h => h.map(c => [c.lat, c.lng] as [number, number]))
+                              ]
+                            : bp.outer.map(c => [c.lat, c.lng] as [number, number])
+                        }
+                        color="#ffff7f"
+                        fillColor="#ffff7f"
+                        fillOpacity={0.5}
+                        weight={3}
                       />
-                    );
+                    ));
                   })}
                 </React.Fragment>
               );
             }
             return null;
           })}
+
+          {!isStripSplit && mergedStripPolygons.map((bp, mIdx) => (
+            <Polygon
+              key={`merged-strip-${mIdx}`}
+              positions={
+                bp.holes.length > 0
+                  ? [
+                      bp.outer.map(c => [c.lat, c.lng] as [number, number]),
+                      ...bp.holes.map(h => h.map(c => [c.lat, c.lng] as [number, number]))
+                    ]
+                  : bp.outer.map(c => [c.lat, c.lng] as [number, number])
+              }
+              color="#ffff7f"
+              fillColor="#ffff7f"
+              fillOpacity={0.5}
+              weight={3}
+            />
+          ))}
 
           {config.subAreaKmlData?.features.map((f, i) => {
             if (f.type === 'Polygon') {

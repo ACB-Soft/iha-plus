@@ -6,7 +6,7 @@ import { KMLData, KMLFeature } from './KMLUtils';
 import GlobalFooter from './GlobalFooter';
 import Header from './Header';
 import { SCALE_TARGET_GSD, FlightConfig, Camera, CAMERAS } from '../src/types/flight';
-import { getBoundingBox, expandPolygon, expandLineToPolygon, splitLineByDistance, getGridPolygon, getSteppedGridPolygon, calculatePolygonArea, getMinBoundingBoxPolygon, calculateOptimumFlightAngle, generateFlightRoute, generateStripFlightRoute, calculateLineBearing, calculateDJIPilot2Stats, formatDurationText } from './GeometryUtils';
+import { getBoundingBox, expandPolygon, expandLineToPolygon, bufferSingleLine, bufferAndMergeLines, splitLineByDistance, getGridPolygon, getSteppedGridPolygon, calculatePolygonArea, getMinBoundingBoxPolygon, calculateOptimumFlightAngle, generateFlightRoute, generateStripFlightRoute, calculateLineBearing, calculateDJIPilot2Stats, formatDurationText } from './GeometryUtils';
 import { generateFlightPlanPDF } from '../src/utils/pdfExport';
 import * as turf from '@turf/turf';
 
@@ -119,70 +119,128 @@ const KMLMapView: React.FC<Props> = ({ projectName, features, config, onBack }) 
   };
 
   // Calculate all geometry and flight lines once
-  const processedFeatures = useMemo(() => features.flatMap(f => {
-    const originalCoords = f.coordinates.map(c => ({ lat: c.lat, lng: c.lng }));
+  const processedFeatures = useMemo(() => {
+    const lineFeatures = config.flightType === 'Strip'
+      ? features.filter(f => f.type === 'LineString')
+      : [];
+    const stripBuf = config.stripBuffer || 50;
+    const isSplit = typeof config.stripSplitDistance === 'number' && config.stripSplitDistance > 0;
 
-    if (f.type === 'LineString' && config.flightType === 'Strip') {
-      const buffer = config.stripBuffer || 50;
-      
-      // Split the line into segments with 20m overlap ONLY if stripSplitDistance is defined
-      const segments = config.stripSplitDistance 
-        ? splitLineByDistance(originalCoords, config.stripSplitDistance, 20)
-        : [originalCoords];
-      
-      return segments.map((segCoords, idx) => {
-        const expandedCoords = expandLineToPolygon(segCoords, buffer);
-        const initialArea = calculatePolygonArea(expandedCoords);
-        
-        return {
-          ...f,
-          name: `${f.name} (Parça ${idx + 1})`,
-          originalCoords: segCoords,
-          expandedCoords,
-          gridCoords: null,
-          rectangleCoords: null,
-          initialArea,
-          finalArea: initialArea
-        };
-      });
-    }
-
-    if (f.type !== 'Polygon') return [{ ...f, originalCoords: [], expandedCoords: null, gridCoords: null, rectangleCoords: null, initialArea: 0, finalArea: 0 }];
-    
-    const initialArea = calculatePolygonArea(originalCoords);
-    
-    const expandedCoords = config.buffer > 0 
-      ? expandPolygon(originalCoords, config.buffer)
-      : null;
-      
-    const gridCoords = config.expandToGrid > 0
-      ? getSteppedGridPolygon(
-          expandedCoords || originalCoords,
-          config.expandToGrid
+    // When unsplit and multiple LineStrings exist, merge their buffers once
+    const mergedStripPolys = (config.flightType === 'Strip' && !isSplit && lineFeatures.length > 1)
+      ? bufferAndMergeLines(
+          lineFeatures.map(lf => lf.coordinates.map(c => ({ lat: c.lat, lng: c.lng }))),
+          stripBuf
         )
       : null;
 
-    const baseForRect = gridCoords || expandedCoords || originalCoords;
+    let mergedEmitted = false;
 
-    let rectangleCoords: any = null;
-    if (config.expandToMinRectangle) {
-      rectangleCoords = getMinBoundingBoxPolygon(baseForRect);
-    } else if (config.expandToRectangle) {
-      rectangleCoords = getGridPolygon(baseForRect, 1);
-    }
-      
-    const finalArea = calculatePolygonArea(rectangleCoords || gridCoords || expandedCoords || originalCoords);
-      
-    return [{
-      ...f,
-      originalCoords,
-      expandedCoords,
-      gridCoords,
-      rectangleCoords,
-      initialArea,
-      finalArea
-    }];
-  }), [features, config, altitude]);
+    return features.flatMap(f => {
+      const originalCoords = f.coordinates.map(c => ({ lat: c.lat, lng: c.lng }));
+
+      if (f.type === 'LineString' && config.flightType === 'Strip') {
+        if (mergedStripPolys) {
+          if (mergedEmitted) {
+            return [{
+              ...f,
+              originalCoords,
+              expandedCoords: null,
+              expandedHoles: [] as { lat: number; lng: number }[][],
+              gridCoords: null,
+              rectangleCoords: null,
+              initialArea: 0,
+              finalArea: 0
+            }];
+          }
+          mergedEmitted = true;
+          return mergedStripPolys.map((poly, idx) => ({
+            ...f,
+            name: mergedStripPolys.length > 1 ? `${f.name} (Birleşik ${idx + 1})` : f.name,
+            originalCoords: idx === 0 ? originalCoords : [],
+            expandedCoords: poly.outer,
+            expandedHoles: poly.holes,
+            gridCoords: null,
+            rectangleCoords: null,
+            initialArea: poly.areaHa,
+            finalArea: poly.areaHa
+          }));
+        }
+
+        // Split the line into segments with 20m overlap ONLY if stripSplitDistance is defined
+        const segments = isSplit
+          ? splitLineByDistance(originalCoords, config.stripSplitDistance!, 20)
+          : [originalCoords];
+
+        return segments.flatMap((segCoords, idx) => {
+          const bufferedPolys = bufferSingleLine(segCoords, stripBuf);
+          if (bufferedPolys.length === 0) {
+            const expandedCoords = expandLineToPolygon(segCoords, stripBuf);
+            const initialArea = calculatePolygonArea(expandedCoords);
+            return [{
+              ...f,
+              name: segments.length > 1 ? `${f.name} (Parça ${idx + 1})` : f.name,
+              originalCoords: segCoords,
+              expandedCoords,
+              expandedHoles: [] as { lat: number; lng: number }[][],
+              gridCoords: null,
+              rectangleCoords: null,
+              initialArea,
+              finalArea: initialArea
+            }];
+          }
+          return bufferedPolys.map((poly, pIdx) => ({
+            ...f,
+            name: segments.length > 1 ? `${f.name} (Parça ${idx + 1})` : f.name,
+            originalCoords: pIdx === 0 ? segCoords : [],
+            expandedCoords: poly.outer,
+            expandedHoles: poly.holes,
+            gridCoords: null,
+            rectangleCoords: null,
+            initialArea: poly.areaHa,
+            finalArea: poly.areaHa
+          }));
+        });
+      }
+
+      if (f.type !== 'Polygon') return [{ ...f, originalCoords: [], expandedCoords: null, expandedHoles: [] as { lat: number; lng: number }[][], gridCoords: null, rectangleCoords: null, initialArea: 0, finalArea: 0 }];
+
+      const initialArea = calculatePolygonArea(originalCoords);
+
+      const expandedCoords = config.buffer > 0
+        ? expandPolygon(originalCoords, config.buffer)
+        : null;
+
+      const gridCoords = config.expandToGrid > 0
+        ? getSteppedGridPolygon(
+            expandedCoords || originalCoords,
+            config.expandToGrid
+          )
+        : null;
+
+      const baseForRect = gridCoords || expandedCoords || originalCoords;
+
+      let rectangleCoords: any = null;
+      if (config.expandToMinRectangle) {
+        rectangleCoords = getMinBoundingBoxPolygon(baseForRect);
+      } else if (config.expandToRectangle) {
+        rectangleCoords = getGridPolygon(baseForRect, 1);
+      }
+
+      const finalArea = calculatePolygonArea(rectangleCoords || gridCoords || expandedCoords || originalCoords);
+
+      return [{
+        ...f,
+        originalCoords,
+        expandedCoords,
+        expandedHoles: [] as { lat: number; lng: number }[][],
+        gridCoords,
+        rectangleCoords,
+        initialArea,
+        finalArea
+      }];
+    });
+  }, [features, config, altitude]);
 
   const boundaryArea = useMemo(() => {
     // Sum up the final areas of all processed features (expanded polygons, strip buffers, etc.)
@@ -336,7 +394,27 @@ const KMLMapView: React.FC<Props> = ({ projectName, features, config, onBack }) 
 
       featuresList.forEach((feature) => {
         const coords = feature.rectangleCoords || feature.gridCoords || feature.expandedCoords || feature.originalCoords;
-        if (coords && coords.length > 0) {
+        const holes: any[][] = (!feature.rectangleCoords && !feature.gridCoords && feature.expandedCoords && feature.expandedHoles) ? feature.expandedHoles : [];
+        if (
+          (feature.type === 'Polygon' && coords && coords.length >= 3) ||
+          (coords && coords.length >= 3 && (feature.rectangleCoords || feature.gridCoords || feature.expandedCoords))
+        ) {
+          const closeRing = (ring: any[]) =>
+            ring.length > 0 && (ring[0].lat !== ring[ring.length - 1].lat || ring[0].lng !== ring[ring.length - 1].lng)
+              ? [...ring, ring[0]]
+              : ring;
+          const closedOuter = closeRing(coords);
+          const innerBoundariesKml = holes.map(hole => {
+            const closedHole = closeRing(hole);
+            return `
+        <innerBoundaryIs>
+          <LinearRing>
+            <coordinates>
+              ${closedHole.map((c: any) => `${c.lng},${c.lat},0`).join(' ')}
+            </coordinates>
+          </LinearRing>
+        </innerBoundaryIs>`;
+          }).join('');
           ucusPlaniKml += `
     <Placemark>
       <name>1-UCUS_PLANI</name>
@@ -348,11 +426,10 @@ const KMLMapView: React.FC<Props> = ({ projectName, features, config, onBack }) 
         <outerBoundaryIs>
           <LinearRing>
             <coordinates>
-              ${coords.map((c: any) => `${c.lng},${c.lat},0`).join(' ')}
-              ${coords[0].lng},${coords[0].lat},0
+              ${closedOuter.map((c: any) => `${c.lng},${c.lat},0`).join(' ')}
             </coordinates>
           </LinearRing>
-        </outerBoundaryIs>
+        </outerBoundaryIs>${innerBoundariesKml}
       </Polygon>
     </Placemark>`;
         }
@@ -607,18 +684,25 @@ const KMLMapView: React.FC<Props> = ({ projectName, features, config, onBack }) 
                       fillOpacity={0}
                       weight={3}
                     />
-                  ) : (
+                  ) : f.originalCoords.length >= 2 ? (
                     <Polyline
                       positions={f.originalCoords.map(c => [c.lat, c.lng] as [number, number])}
                       color="red"
                       weight={3}
                     />
-                  )}
+                  ) : null}
                   
                   {/* Expanded, Grid or Rectangle Polygon (Yeni oluşturulan Uçuş Planı alanı - Sarı) */}
                   {(f.expandedCoords || f.gridCoords || f.rectangleCoords) && (
                     <Polygon 
-                      positions={(f.rectangleCoords || f.gridCoords || f.expandedCoords || []).map(c => [c.lat, c.lng] as [number, number])} 
+                      positions={
+                        (!f.rectangleCoords && !f.gridCoords && f.expandedCoords && f.expandedHoles && f.expandedHoles.length > 0)
+                          ? [
+                              f.expandedCoords.map(c => [c.lat, c.lng] as [number, number]),
+                              ...f.expandedHoles.map(hole => hole.map(c => [c.lat, c.lng] as [number, number]))
+                            ]
+                          : (f.rectangleCoords || f.gridCoords || f.expandedCoords || []).map(c => [c.lat, c.lng] as [number, number])
+                      }
                       color="#ffff7f"
                       fillColor="#ffff7f"
                       fillOpacity={0.5}

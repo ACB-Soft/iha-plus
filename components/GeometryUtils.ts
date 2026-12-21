@@ -144,117 +144,219 @@ export const expandPolygon = (coords: Point[], bufferMeters: number) => {
   return result;
 };
 
+export interface BufferedPolygon {
+  outer: Point[];
+  holes: Point[][];
+  areaHa: number;
+}
+
 /**
- * Expands a LineString (polyline) into a Polygon using "Square Buffer" logic.
+ * Removes invalid (non-finite) and consecutive duplicate/near-duplicate points from a polyline.
  */
-export const expandLineToPolygon = (coords: Point[], bufferMeters: number) => {
-  if (bufferMeters <= 0 || coords.length < 2) return coords;
-
-  const n = coords.length;
-  const centerLat = coords.reduce((sum, c) => sum + c.lat, 0) / n;
-  const { latDeg, lngDeg } = metersToDegrees(bufferMeters, centerLat);
-
-  const leftSide: Point[] = [];
-  const rightSide: Point[] = [];
-
-  for (let i = 0; i < n; i++) {
-    const pPrev = i > 0 ? coords[i - 1] : null;
-    const pCurr = coords[i];
-    const pNext = i < n - 1 ? coords[i + 1] : null;
-
-    let nx = 0, ny = 0;
-
-    if (!pPrev && pNext) {
-      // Start point: perpendicular to first segment
-      const dx = (pNext.lng - pCurr.lng) / lngDeg;
-      const dy = (pNext.lat - pCurr.lat) / latDeg;
-      const len = Math.sqrt(dx * dx + dy * dy);
-      nx = -dy / len;
-      ny = dx / len;
-    } else if (pPrev && !pNext) {
-      // End point: perpendicular to last segment
-      const dx = (pCurr.lng - pPrev.lng) / lngDeg;
-      const dy = (pCurr.lat - pPrev.lat) / latDeg;
-      const len = Math.sqrt(dx * dx + dy * dy);
-      nx = -dy / len;
-      ny = dx / len;
-    } else if (pPrev && pNext) {
-      // Intermediate point: average of normals (bisector)
-      const dx1 = (pCurr.lng - pPrev.lng) / lngDeg;
-      const dy1 = (pCurr.lat - pPrev.lat) / latDeg;
-      const len1 = Math.sqrt(dx1 * dx1 + dy1 * dy1);
-      const n1x = -dy1 / len1;
-      const n1y = dx1 / len1;
-
-      const dx2 = (pNext.lng - pCurr.lng) / lngDeg;
-      const dy2 = (pNext.lat - pCurr.lat) / latDeg;
-      const len2 = Math.sqrt(dx2 * dx2 + dy2 * dy2);
-      const n2x = -dy2 / len2;
-      const n2y = dx2 / len2;
-
-      const bx = n1x + n2x;
-      const by = n1y + n2y;
-      const bl = Math.sqrt(bx * bx + by * by);
-
-      if (bl < 1e-6) {
-        nx = n1x;
-        ny = n1y;
-      } else {
-        const dot = n1x * n2x + n1y * n2y;
-        const cosHalfAngleSq = (1.0 + dot) / 2.0;
-        const miterScale = 1.0 / Math.sqrt(Math.max(cosHalfAngleSq, 0.01));
-        const safeScale = Math.min(miterScale, 3);
-        nx = (bx / bl) * safeScale;
-        ny = (by / bl) * safeScale;
-      }
+export const sanitizeLineCoords = (coords: Point[], minDistMeters: number = 0.05): Point[] => {
+  if (!coords || coords.length === 0) return [];
+  const cleaned: Point[] = [];
+  for (const c of coords) {
+    if (!c || !Number.isFinite(c.lat) || !Number.isFinite(c.lng)) continue;
+    if (cleaned.length === 0) {
+      cleaned.push({ lat: c.lat, lng: c.lng });
+      continue;
     }
+    const prev = cleaned[cleaned.length - 1];
+    if (prev.lat === c.lat && prev.lng === c.lng) continue;
+    const dist = turf.distance([prev.lng, prev.lat], [c.lng, c.lat], { units: 'meters' });
+    if (dist >= minDistMeters) {
+      cleaned.push({ lat: c.lat, lng: c.lng });
+    }
+  }
+  return cleaned;
+};
 
-    leftSide.push({
-      lat: pCurr.lat + ny * latDeg,
-      lng: pCurr.lng + nx * lngDeg
-    });
-    rightSide.push({
-      lat: pCurr.lat - ny * latDeg,
-      lng: pCurr.lng - nx * lngDeg
-    });
+/**
+ * Extracts closed outer rings, inner hole rings, and exact geodesic area (ha)
+ * from a GeoJSON Polygon or MultiPolygon feature.
+ */
+const extractBufferedPolygons = (feature: any): BufferedPolygon[] => {
+  if (!feature || !feature.geometry) return [];
+  const geom = feature.geometry;
+  const polyCoordsList: number[][][][] =
+    geom.type === 'Polygon'
+      ? [geom.coordinates]
+      : geom.type === 'MultiPolygon'
+        ? geom.coordinates
+        : [];
+
+  const results: BufferedPolygon[] = [];
+  for (const polyCoords of polyCoordsList) {
+    if (!polyCoords || !polyCoords[0] || polyCoords[0].length < 4) continue;
+    const toPoints = (ring: number[][]): Point[] => {
+      const pts = ring.map(c => ({ lng: c[0], lat: c[1] }));
+      const first = pts[0];
+      const last = pts[pts.length - 1];
+      if (first && last && (first.lat !== last.lat || first.lng !== last.lng)) {
+        pts.push({ ...first });
+      }
+      return pts;
+    };
+    const outer = toPoints(polyCoords[0]);
+    const holes = polyCoords
+      .slice(1)
+      .filter(ring => ring && ring.length >= 4)
+      .map(toPoints);
+    let areaHa = 0;
+    try {
+      areaHa = turf.area(turf.polygon(polyCoords)) / 10000;
+    } catch {
+      areaHa = calculatePolygonArea(outer);
+    }
+    results.push({ outer, holes, areaHa });
+  }
+  return results;
+};
+
+/**
+ * Creates a topologically valid Turf.js buffer feature from a single polyline.
+ */
+const createLineBufferFeature = (coords: Point[], bufferMeters: number, steps: number = 12): any | null => {
+  if (bufferMeters <= 0 || !coords || coords.length === 0) return null;
+  const cleaned = sanitizeLineCoords(coords);
+  if (cleaned.length === 0) return null;
+
+  try {
+    if (cleaned.length === 1) {
+      return turf.buffer(turf.point([cleaned[0].lng, cleaned[0].lat]), bufferMeters, {
+        units: 'meters',
+        steps
+      }) || null;
+    }
+    const line = turf.lineString(cleaned.map(c => [c.lng, c.lat]));
+    return turf.buffer(line, bufferMeters, {
+      units: 'meters',
+      steps
+    }) || null;
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * Buffers a single LineString into one or more topologically valid polygons
+ * (preserving inner holes if the buffered line forms a loop).
+ */
+export const bufferSingleLine = (
+  coords: Point[],
+  bufferMeters: number,
+  steps: number = 12
+): BufferedPolygon[] => {
+  const buffered = createLineBufferFeature(coords, bufferMeters, steps);
+  if (!buffered) return [];
+  return extractBufferedPolygons(buffered);
+};
+
+/**
+ * Buffers multiple LineStrings and merges/dissolves all overlapping or touching
+ * buffer areas into unified polygons using Turf.js union.
+ */
+export const bufferAndMergeLines = (
+  lines: Point[][],
+  bufferMeters: number,
+  steps: number = 12
+): BufferedPolygon[] => {
+  if (bufferMeters <= 0 || !lines || lines.length === 0) return [];
+
+  const features: any[] = [];
+  for (const lineCoords of lines) {
+    const buf = createLineBufferFeature(lineCoords, bufferMeters, steps);
+    if (buf && buf.geometry) {
+      features.push(buf);
+    }
   }
 
-  // Combine to form a closed polygon
-  // Start with left side, then reverse right side
-  return [...leftSide, ...rightSide.reverse(), leftSide[0]];
+  if (features.length === 0) return [];
+  if (features.length === 1) return extractBufferedPolygons(features[0]);
+
+  try {
+    const merged = turf.union(turf.featureCollection(features));
+    if (merged && merged.geometry) {
+      return extractBufferedPolygons(merged);
+    }
+  } catch {
+    // Iterative union fallback if bulk union encounters a topology edge case
+    try {
+      let acc = features[0];
+      for (let i = 1; i < features.length; i++) {
+        try {
+          const next = turf.union(turf.featureCollection([acc, features[i]]));
+          if (next && next.geometry) acc = next;
+        } catch {
+          // Keep accumulated polygon
+        }
+      }
+      if (acc && acc.geometry) {
+        return extractBufferedPolygons(acc);
+      }
+    } catch {
+      // Fall through to individual polygons
+    }
+  }
+
+  return features.flatMap(f => extractBufferedPolygons(f));
+};
+
+/**
+ * Expands a LineString (polyline) into a single closed Polygon outer ring using
+ * topologically valid Turf.js buffer logic (handles sharp bends, hairpins, loops,
+ * self-intersections, and duplicate vertices without gaps or bowties).
+ */
+export const expandLineToPolygon = (coords: Point[], bufferMeters: number): Point[] => {
+  if (bufferMeters <= 0 || !coords || coords.length < 2) return coords;
+
+  const polygons = bufferSingleLine(coords, bufferMeters, 12);
+  if (polygons.length === 0) return coords;
+
+  if (polygons.length === 1) return polygons[0].outer;
+
+  const largest = polygons.reduce((best, curr) => (curr.areaHa > best.areaHa ? curr : best));
+  return largest.outer;
 };
 
 /**
  * Splits a line into segments of a given distance with a specified overlap.
  */
 export const splitLineByDistance = (coords: Point[], segmentLengthMeters: number, overlapMeters: number = 20) => {
-  if (coords.length < 2) return [coords];
+  const cleaned = sanitizeLineCoords(coords);
+  if (cleaned.length < 2 || segmentLengthMeters <= 0) return [cleaned.length > 0 ? cleaned : coords];
 
-  const line = turf.lineString(coords.map(c => [c.lng, c.lat]));
+  const line = turf.lineString(cleaned.map(c => [c.lng, c.lat]));
   const totalLength = turf.length(line, { units: 'meters' });
 
-  if (totalLength <= segmentLengthMeters) return [coords];
+  if (totalLength <= segmentLengthMeters) return [cleaned];
 
+  const safeOverlap = Math.max(0, Math.min(overlapMeters, segmentLengthMeters * 0.5));
   const segments: Point[][] = [];
   let currentStart = 0;
 
   while (currentStart < totalLength) {
-    let currentEnd = currentStart + segmentLengthMeters;
-    
+    const currentEnd = currentStart + segmentLengthMeters;
+
     // If it's not the first segment, start overlapMeters before
-    const actualStart = Math.max(0, currentStart - (segments.length > 0 ? overlapMeters : 0));
+    const actualStart = Math.max(0, currentStart - (segments.length > 0 ? safeOverlap : 0));
     const actualEnd = Math.min(totalLength, currentEnd);
 
     const sliced = turf.lineSliceAlong(line, actualStart, actualEnd, { units: 'meters' });
-    const segmentCoords = sliced.geometry.coordinates.map(c => ({ lng: c[0], lat: c[1] }));
-    
-    segments.push(segmentCoords);
-    
+    const segmentCoords = sanitizeLineCoords(
+      sliced.geometry.coordinates.map(c => ({ lng: c[0], lat: c[1] }))
+    );
+
+    if (segmentCoords.length >= 2) {
+      segments.push(segmentCoords);
+    }
+
     if (actualEnd >= totalLength) break;
     currentStart = actualEnd;
   }
 
-  return segments;
+  return segments.length > 0 ? segments : [cleaned];
 };
 
 /**
@@ -753,7 +855,8 @@ export const generateStripFlightRoute = (
   focalLength: number = 8.8,
   altitude: number = 120
 ): Point[] => {
-  if (!lineCoords || lineCoords.length < 2) return [];
+  const cleanedLine = sanitizeLineCoords(lineCoords);
+  if (!cleanedLine || cleanedLine.length < 2) return [];
 
   // Footprint & strip width calculation
   const footprintWidth = (altitude * sensorWidth) / focalLength;
@@ -766,7 +869,7 @@ export const generateStripFlightRoute = (
   const totalSpan = (passesCount - 1) * stripWidth;
   const startOffset = -totalSpan / 2;
 
-  const lineGeoJson = turf.lineString(lineCoords.map(c => [c.lng, c.lat]));
+  const lineGeoJson = turf.lineString(cleanedLine.map(c => [c.lng, c.lat]));
 
   const route: Point[] = [];
 
@@ -775,13 +878,13 @@ export const generateStripFlightRoute = (
     
     let passPoints: Point[] = [];
     if (Math.abs(offsetDist) < 0.1) {
-      passPoints = lineCoords.map(c => ({ lat: c.lat, lng: c.lng }));
+      passPoints = cleanedLine.map(c => ({ lat: c.lat, lng: c.lng }));
     } else {
       try {
         const offsetGeo = turf.lineOffset(lineGeoJson, offsetDist, { units: 'meters' });
         passPoints = offsetGeo.geometry.coordinates.map(([lng, lat]) => ({ lat, lng }));
       } catch (err) {
-        passPoints = lineCoords.map(c => ({ lat: c.lat, lng: c.lng }));
+        passPoints = cleanedLine.map(c => ({ lat: c.lat, lng: c.lng }));
       }
     }
 

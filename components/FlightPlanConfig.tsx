@@ -12,6 +12,7 @@ import * as turf from '@turf/turf';
 import { 
   expandPolygon, 
   expandLineToPolygon, 
+  bufferSingleLine,
   getSteppedGridPolygon, 
   getMinBoundingBoxPolygon, 
   getGridPolygon, 
@@ -189,7 +190,8 @@ const FlightPlanConfig: React.FC<Props> = ({
 
   const livePreviewData = React.useMemo(() => {
     if (!kmlData || !kmlData.features || kmlData.features.length === 0) return null;
-    const feature = kmlData.features[0];
+    const targetType = flightType === 'Normal' ? 'Polygon' : 'LineString';
+    const feature = kmlData.features.find(f => f.type === targetType) || kmlData.features[0];
     const originalCoords = feature.coordinates || [];
     if (originalCoords.length === 0) return null;
 
@@ -206,14 +208,15 @@ const FlightPlanConfig: React.FC<Props> = ({
       }
 
       const activeBoundary = rectCoords || gridded || expanded || originalCoords;
-      const areaM2 = calculatePolygonArea(activeBoundary);
-      const originalAreaM2 = calculatePolygonArea(originalCoords);
+      const areaHa = calculatePolygonArea(activeBoundary);
+      const originalAreaHa = calculatePolygonArea(originalCoords);
 
       return {
         originalCoords,
         activeBoundary,
-        areaHa: areaM2 / 10000,
-        originalAreaHa: originalAreaM2 / 10000,
+        activeBoundaryHoles: [] as { lat: number; lng: number }[][],
+        areaHa,
+        originalAreaHa,
         isModified: !!(buffer > 0 || expandToGrid > 0 || expandToRectangle || expandToMinRectangle)
       };
     } else {
@@ -223,14 +226,20 @@ const FlightPlanConfig: React.FC<Props> = ({
         const line = turf.lineString(lineCoords);
         totalMeters = Math.round(turf.length(line, { units: 'meters' }));
       }
-      const corridor = expandLineToPolygon(originalCoords, stripBuffer || 50);
-      const corridorAreaM2 = calculatePolygonArea(corridor);
+      const bufferedPolys = bufferSingleLine(originalCoords, stripBuffer || 50);
+      const primaryPoly = bufferedPolys.length > 0
+        ? bufferedPolys.reduce((best, curr) => (curr.areaHa > best.areaHa ? curr : best))
+        : null;
+      const corridor = primaryPoly ? primaryPoly.outer : expandLineToPolygon(originalCoords, stripBuffer || 50);
+      const corridorHoles = primaryPoly ? primaryPoly.holes : [];
+      const corridorAreaHa = primaryPoly ? primaryPoly.areaHa : calculatePolygonArea(corridor);
 
       return {
         originalCoords,
         activeBoundary: corridor,
+        activeBoundaryHoles: corridorHoles,
         stripLengthMeters: totalMeters,
-        areaHa: corridorAreaM2 / 10000,
+        areaHa: corridorAreaHa,
         isModified: true
       };
     }
@@ -279,16 +288,14 @@ const FlightPlanConfig: React.FC<Props> = ({
         let totalMins = 0;
         let totalDistance = 0;
         splitSegs.forEach(seg => {
-          const expanded = expandLineToPolygon(seg, stripBuffer || 50);
-          const optAngle = calculateLineBearing(seg);
           const route = generateStripFlightRoute(
-            expanded, 
-            optAngle, 
-            height, 
-            activeCamera.sensorWidth || 13.2, 
-            activeCamera.focalLength || 8.8, 
-            80, 
-            70
+            seg,
+            stripBuffer || 50,
+            70,
+            80,
+            activeCamera.sensorWidth || 13.2,
+            activeCamera.focalLength || 8.8,
+            height
           );
           const stats = calculateDJIPilot2Stats(
             route, 
@@ -1066,7 +1073,14 @@ const FlightPlanConfig: React.FC<Props> = ({
               {/* Genişletilmiş / Tampon Uçuş Bölgesi (Sarı) */}
               {livePreviewData && (
                 <Polygon
-                  positions={livePreviewData.activeBoundary.map(c => [c.lat, c.lng] as [number, number])}
+                  positions={
+                    livePreviewData.activeBoundaryHoles && livePreviewData.activeBoundaryHoles.length > 0
+                      ? [
+                          livePreviewData.activeBoundary.map(c => [c.lat, c.lng] as [number, number]),
+                          ...livePreviewData.activeBoundaryHoles.map(hole => hole.map(c => [c.lat, c.lng] as [number, number]))
+                        ]
+                      : livePreviewData.activeBoundary.map(c => [c.lat, c.lng] as [number, number])
+                  }
                   color="#ffff7f"
                   fillColor="#ffff7f"
                   fillOpacity={0.4}
